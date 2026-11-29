@@ -9,11 +9,16 @@ real-time voice clone risk assessment verdicts:
    -> SIP/2.0 183 Session Progress (Early Media with dynamic challenge injection via SIP INFO)
 3. STEP_UP_VERIFICATION (Score > 0.65):
    -> SIP/2.0 488 Not Acceptable Here (Voice Clone Impersonation Detected / Audio Quarantined)
+
+Provides real network datagram dispatch to SIP Proxies, Session Border Controllers (SBCs),
+and IP-PBX platforms (Asterisk, FreeSWITCH, Kamailio) via UDP/TCP sockets.
 """
 
+import os
+import socket
 import time
 import uuid
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union
 from enum import Enum
 
 
@@ -125,15 +130,70 @@ def generate_sip_packet(
     }
 
 
+def send_sip_datagram(
+    packet_payload: Union[str, Dict[str, Any]],
+    host: str = "127.0.0.1",
+    port: int = 5060,
+    transport: str = "udp",
+    timeout: float = 2.0,
+) -> Dict[str, Any]:
+    """
+    Transmits an RFC 3261 SIP datagram directly to a SIP Proxy / PBX (Asterisk, FreeSWITCH, Kamailio).
+    Supports UDP (default) and TCP socket transport.
+    """
+    raw_message = (
+        packet_payload["raw_sip_message"]
+        if isinstance(packet_payload, dict) and "raw_sip_message" in packet_payload
+        else str(packet_payload)
+    )
+    data = raw_message.encode("utf-8")
+    t0 = time.time()
+
+    try:
+        if transport.lower() == "tcp":
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect((host, port))
+                sock.sendall(data)
+        else:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.sendto(data, (host, port))
+
+        latency_ms = round((time.time() - t0) * 1000, 2)
+        return {
+            "status": "dispatched",
+            "transport": transport.upper(),
+            "destination": f"{host}:{port}",
+            "bytes_sent": len(data),
+            "latency_ms": latency_ms,
+            "error": None,
+        }
+    except Exception as e:
+        latency_ms = round((time.time() - t0) * 1000, 2)
+        return {
+            "status": "failed",
+            "transport": transport.upper(),
+            "destination": f"{host}:{port}",
+            "bytes_sent": 0,
+            "latency_ms": latency_ms,
+            "error": str(e),
+        }
+
+
 def trigger_sip_action(
     session_id: str,
     verdict: str,
     call_id: Optional[str] = None,
     challenge_prompt: Optional[str] = None,
     risk_score: float = 0.0,
+    dispatch_socket: bool = False,
+    proxy_host: Optional[str] = None,
+    proxy_port: int = 5060,
 ) -> Dict[str, Any]:
     """
-    Dispatches a SIP protocol action for a call session and returns the structured payload.
+    Dispatches a SIP protocol action for a call session and optionally transmits the datagram
+    to the configured carrier SIP proxy.
     """
     packet = generate_sip_packet(
         session_id=session_id,
@@ -142,4 +202,23 @@ def trigger_sip_action(
         challenge_prompt=challenge_prompt,
         risk_score=risk_score,
     )
+
+    host = proxy_host or os.getenv("SIP_PROXY_HOST")
+    should_dispatch = dispatch_socket or (host is not None)
+
+    if should_dispatch and host:
+        transport = os.getenv("SIP_TRANSPORT", "udp").lower()
+        dispatch_telemetry = send_sip_datagram(
+            packet_payload=packet,
+            host=host,
+            port=int(os.getenv("SIP_PROXY_PORT", str(proxy_port))),
+            transport=transport,
+        )
+        packet["socket_dispatch"] = dispatch_telemetry
+    else:
+        packet["socket_dispatch"] = {
+            "status": "simulated",
+            "notice": "Carrier SIP packet generated in memory. Set SIP_PROXY_HOST to transmit to live Asterisk/FreeSWITCH PBX."
+        }
+
     return packet

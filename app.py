@@ -6,6 +6,8 @@ import hmac
 import json
 import logging
 import os
+import secrets
+import socket
 import time
 import uuid
 from typing import List, Optional, Set
@@ -56,29 +58,107 @@ SERVICE_START_TIME = time.time()
 setup_soc_logging()
 logger = get_soc_logger("meikural_soc")
 
-DEFAULT_API_KEY = "meikural-dev-key-2026"
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
 DEMO_MODE = os.getenv("DEMO_MODE", "0").lower() in ("1", "true", "yes")
-MEIKURAL_API_KEY = os.getenv("MEIKURAL_API_KEY", "")
+MEIKURAL_API_KEY = os.getenv("MEIKURAL_API_KEY", "").strip()
 
-# In production mode (ENVIRONMENT == "production" or DEMO_MODE not set/false):
+# Enforce secure keys in production; generate ephemeral runtime key in development
 is_production = (ENVIRONMENT == "production") or (not DEMO_MODE)
 if is_production:
-    if not MEIKURAL_API_KEY or MEIKURAL_API_KEY == DEFAULT_API_KEY:
-        raise RuntimeError("CRITICAL SECURITY ERROR: MEIKURAL_API_KEY must be configured in production environment.")
+    if not MEIKURAL_API_KEY:
+        raise RuntimeError(
+            "CRITICAL SECURITY ERROR: MEIKURAL_API_KEY must be configured in production environment."
+        )
 else:
     if not MEIKURAL_API_KEY:
-        MEIKURAL_API_KEY = DEFAULT_API_KEY
-    if MEIKURAL_API_KEY == DEFAULT_API_KEY:
+        MEIKURAL_API_KEY = secrets.token_urlsafe(32)
         logger.warning(
             "\n" + "=" * 78 + "\n"
-            "[SECURITY NOTICE] MEIKURAL_API_KEY using dev default ('meikural-dev-key-2026') in DEMO_MODE.\n"
+            "[SECURITY NOTICE] No MEIKURAL_API_KEY configured. Generated ephemeral runtime secret:\n"
+            f"  API Key: {MEIKURAL_API_KEY}\n"
             "Configure MEIKURAL_API_KEY in your environment or .env file before production use.\n"
             + "=" * 78
         )
 
+# Ephemeral operator session token signing key
+SESSION_SIGNING_SECRET = hashlib.sha256((MEIKURAL_API_KEY + ":session_salt_2026").encode("utf-8")).digest()
+
+
+def generate_session_token(ttl_seconds: int = 7200, role: str = "operator") -> str:
+    """
+    Generates a cryptographically signed, short-lived operator session token for the browser dashboard.
+    Keeps the master MEIKURAL_API_KEY strictly unexposed to client-side code.
+    Format: mk_sess_<session_uuid>_<expiry_timestamp>_<signature>
+    """
+    sess_id = uuid.uuid4().hex[:12]
+    expires_at = int(time.time()) + ttl_seconds
+    payload = f"{sess_id}:{expires_at}:{role}"
+    sig = hmac.new(SESSION_SIGNING_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f"mk_sess_{sess_id}_{expires_at}_{sig}"
+
+
+def verify_session_token(token: str) -> Optional[dict]:
+    """
+    Verifies the integrity, expiry, and signature of an ephemeral session token.
+    Returns session dict if valid, None otherwise.
+    """
+    if not token or not token.startswith("mk_sess_"):
+        return None
+    parts = token.split("_")
+    if len(parts) != 5:  # mk, sess, sess_id, expires_at, sig
+        return None
+    _, _, sess_id, expires_at_str, provided_sig = parts
+    try:
+        expires_at = int(expires_at_str)
+    except ValueError:
+        return None
+
+    if time.time() > expires_at:
+        return None
+
+    payload = f"{sess_id}:{expires_at}:operator"
+    expected_sig = hmac.new(SESSION_SIGNING_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    if hmac.compare_digest(provided_sig, expected_sig):
+        return {"session_id": sess_id, "expires_at": expires_at, "role": "operator"}
+    return None
+
+
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 http_bearer = HTTPBearer(auto_error=False)
+
+
+async def verify_auth(
+    request: Request,
+    api_key: Optional[str] = Security(api_key_header),
+    bearer: Optional[HTTPAuthorizationCredentials] = Security(http_bearer),
+) -> str:
+    """
+    Authenticates requests for operational endpoints (telemetry, calls, scoring).
+    Accepts master MEIKURAL_API_KEY, signed operator session token, or query parameter 'token'.
+    """
+    token = (
+        api_key
+        or request.headers.get("x-meikural-key")
+        or request.headers.get("x-api-key")
+        or (bearer.credentials if bearer else None)
+        or request.query_params.get("token")
+    )
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required: Provide X-API-Key header or Authorization: Bearer <token>.",
+        )
+    # Check master API key
+    if hmac.compare_digest(token, MEIKURAL_API_KEY):
+        return "admin"
+    # Check signed ephemeral operator token
+    sess = verify_session_token(token)
+    if sess:
+        return sess["role"]
+    raise HTTPException(
+        status_code=401,
+        detail="Unauthorized: Invalid or expired authentication credentials.",
+    )
 
 
 async def verify_admin_auth(
@@ -86,11 +166,20 @@ async def verify_admin_auth(
     api_key: Optional[str] = Security(api_key_header),
     bearer: Optional[HTTPAuthorizationCredentials] = Security(http_bearer),
 ) -> str:
-    token = api_key or request.headers.get("x-meikural-key") or request.headers.get("x-api-key") or (bearer.credentials if bearer else None)
+    """
+    Strict administrative authentication for destructive/management operations.
+    Requires the master MEIKURAL_API_KEY.
+    """
+    token = (
+        api_key
+        or request.headers.get("x-meikural-key")
+        or request.headers.get("x-api-key")
+        or (bearer.credentials if bearer else None)
+    )
     if not token or not hmac.compare_digest(token, MEIKURAL_API_KEY):
         raise HTTPException(
-            status_code=401,
-            detail="Unauthorized: Valid X-API-Key or Bearer token required for administrative operations."
+            status_code=403,
+            detail="Forbidden: Administrative privileges (master MEIKURAL_API_KEY) required.",
         )
     return token
 
@@ -168,10 +257,10 @@ def startup_event():
         logger.info(f" - Automated Threat Email Mode: {'ENABLED (Live threats send real emails)' if is_live_email_dispatch_enabled() else 'REHEARSAL MODE (Emails suppressed during playback to prevent inbox spam)'}")
     else:
         logger.info(" - SMTP Alert Dispatch: SIMULATED (No SMTP credentials)")
-    if MEIKURAL_API_KEY == "meikural-dev-key-2026":
-        logger.warning(" - [SECURITY NOTICE] MEIKURAL_API_KEY using dev default ('meikural-dev-key-2026')")
+    if os.getenv("MEIKURAL_API_KEY", "").strip():
+        logger.info(" - Administrative API Authentication: CONFIGURED (Environment Secret Active)")
     else:
-        logger.info(" - Administrative API Authentication: CONFIGURED (Production Secret Active)")
+        logger.warning(" - [SECURITY NOTICE] Ephemeral Runtime API Key Active (Not persistent across restarts)")
     logger.info("=" * 78 + "\n")
 
 
@@ -249,16 +338,23 @@ async def get_dashboard():
     if os.path.exists(react_index):
         with open(react_index, "r", encoding="utf-8") as f:
             html = f.read()
-        injected = f'<script>window.__MEIKURAL_API_KEY__ = {json.dumps(MEIKURAL_API_KEY)};</script>'
+        session_token = generate_session_token(ttl_seconds=7200)
+        injected = f'<script>window.__MEIKURAL_SESSION_TOKEN__ = {json.dumps(session_token)};</script>'
         html = html.replace("<head>", f"<head>{injected}", 1)
         return HTMLResponse(content=html, media_type="text/html")
     raise HTTPException(status_code=404, detail="Dashboard index not found in frontend/dist")
 
 
-@app.get("/api/client-auth")
-def get_client_auth():
-    """Returns active client administrative key for authenticated browser sessions in DEMO_MODE."""
-    return {"api_key": MEIKURAL_API_KEY if DEMO_MODE else None}
+@app.post("/api/auth/session")
+def create_session_endpoint():
+    """Returns a short-lived cryptographically signed operator session token for the browser dashboard."""
+    token = generate_session_token(ttl_seconds=7200)
+    return {
+        "session_token": token,
+        "token_type": "Bearer",
+        "expires_in": 7200,
+        "role": "operator",
+    }
 
 
 @app.get("/favicon.svg")
@@ -305,7 +401,7 @@ def health_check():
 
 
 @app.post("/calls", response_model=CallResponse)
-def create_call_endpoint(req: CallCreateRequest):
+def create_call_endpoint(req: CallCreateRequest, _auth: str = Depends(verify_auth)):
     """
     Creates a new call record with salted SHA-256 caller ID hashing for zero-trust privacy.
     """
@@ -329,7 +425,7 @@ def create_call_endpoint(req: CallCreateRequest):
 
 
 @app.get("/calls", response_model=List[CallResponse])
-def get_recent_calls_endpoint(limit: int = Query(20, ge=1, le=100)):
+def get_recent_calls_endpoint(limit: int = Query(20, ge=1, le=100), _auth: str = Depends(verify_auth)):
     """
     Retrieves recent call records.
     """
@@ -350,7 +446,7 @@ def get_recent_calls_endpoint(limit: int = Query(20, ge=1, le=100)):
 
 
 @app.get("/calls/{session_id}", response_model=CallResponse)
-def get_call_endpoint(session_id: str):
+def get_call_endpoint(session_id: str, _auth: str = Depends(verify_auth)):
     """
     Retrieves a call record and privacy compliance status.
     """
@@ -370,7 +466,7 @@ def get_call_endpoint(session_id: str):
 
 
 @app.get("/calls/{session_id}/events", response_model=List[EventRecord])
-def get_call_events_endpoint(session_id: str):
+def get_call_events_endpoint(session_id: str, _auth: str = Depends(verify_auth)):
     """
     Retrieves chronological telemetry events for a call session.
     """
@@ -379,7 +475,7 @@ def get_call_events_endpoint(session_id: str):
 
 
 @app.get("/calls/{session_id}/verify")
-def verify_call_chain_endpoint(session_id: str):
+def verify_call_chain_endpoint(session_id: str, _auth: str = Depends(verify_auth)):
     """
     Verifies cryptographic hash-chain integrity across all telemetry events for a call session.
     Walks all sequential events and confirms sha256(prev_hash + session_id + timestamp + score + verdict).
@@ -401,7 +497,7 @@ def verify_call_chain_endpoint(session_id: str):
 
 
 @app.get("/calls/{session_id}/report", response_class=PlainTextResponse)
-def download_incident_report_endpoint(session_id: str):
+def download_incident_report_endpoint(session_id: str, _auth: str = Depends(verify_auth)):
     """
     Downloads a structured forensic incident report for a call session.
     """
@@ -471,7 +567,7 @@ def download_incident_report_endpoint(session_id: str):
 
 
 @app.get("/calls/{session_id}/certificate", response_class=HTMLResponse)
-def get_forensic_certificate_endpoint(session_id: str):
+def get_forensic_certificate_endpoint(session_id: str, _auth: str = Depends(verify_auth)):
     """
     Returns an official, cryptographically verifiable Forensic Incident Certificate (HTML & Print-to-PDF).
     Features salted SHA-256 caller ID, HMAC-SHA256 digital signature, and DPDP Act 2023 compliance seal.
@@ -901,7 +997,7 @@ def get_forensic_certificate_endpoint(session_id: str):
 
 
 @app.post("/calls/{session_id}/challenge/trigger")
-async def trigger_challenge_endpoint(session_id: str, challenge_type: Optional[str] = None):
+async def trigger_challenge_endpoint(session_id: str, challenge_type: Optional[str] = None, _auth: str = Depends(verify_auth)):
     """
     Manually triggers an unscripted dynamic micro-challenge for an active session.
     """
@@ -946,7 +1042,7 @@ async def trigger_challenge_endpoint(session_id: str, challenge_type: Optional[s
 
 
 @app.post("/calls/{session_id}/challenge/verify")
-async def verify_challenge_endpoint(session_id: str, passed: bool = True):
+async def verify_challenge_endpoint(session_id: str, passed: bool = True, _auth: str = Depends(verify_auth)):
     """
     Resolves the conversational micro-challenge with a verified liveness verdict.
     """
@@ -1054,7 +1150,7 @@ _init_safe, _init_step = parse_rules_thresholds(load_rules())
 fusion_engine.set_thresholds(safe_threshold=_init_safe, step_up_threshold=_init_step)
 
 @app.get("/api/rules")
-def get_rules():
+def get_rules(_auth: str = Depends(verify_auth)):
     return load_rules()
 
 @app.post("/api/rules")
@@ -1068,7 +1164,7 @@ def update_rules(request: Request, rules: dict, _admin: str = Depends(verify_adm
     return {"status": "ok", "rules": current}
 
 @app.get("/api/compliance/stats")
-def get_compliance_stats():
+def get_compliance_stats(_auth: str = Depends(verify_auth)):
     calls = database.get_recent_calls(limit=500)
     return {
         "status": "ok",
@@ -1097,7 +1193,7 @@ def isolate_trunk(request: Request, session_id: str, _admin: str = Depends(verif
     return {"status": "ok", "session_id": session_id, "state": "ISOLATED"}
 
 @app.get("/api/trunks/isolated")
-def get_isolated_trunks():
+def get_isolated_trunks(_auth: str = Depends(verify_auth)):
     return list(isolated_trunks)
 
 @app.post("/api/test-dispatch")
@@ -1152,6 +1248,7 @@ async def score_audio_file(
     file: Optional[UploadFile] = File(None),
     audio: Optional[UploadFile] = File(None),
     codec: Optional[str] = Query(None, description="Simulated telephony codec: g711_ulaw, g711_alaw, pstn_narrowband, amr_wb"),
+    _auth: str = Depends(verify_auth),
 ):
     """
     HTTP POST endpoint to score an uploaded audio file (WAV, FLAC, MP3, etc.) with full telemetry and optional telephony codec simulation.
@@ -1304,11 +1401,30 @@ async def score_audio_file(
 
 
 @app.websocket("/ws/audio")
-async def websocket_audio_endpoint(websocket: WebSocket):
+async def websocket_audio_endpoint(websocket: WebSocket, token: Optional[str] = Query(None)):
     """
-    WebSocket endpoint for real-time audio chunk scoring with session & challenge state tracking,
+    Authenticated WebSocket endpoint for real-time audio chunk scoring with session & challenge state tracking,
     multi-modal fusion engine, zero-trust SQLite logging, and automatic step-up alert triggers.
     """
+    auth_token = token or websocket.headers.get("x-api-key") or websocket.headers.get("x-meikural-key")
+    if not auth_token:
+        auth_hdr = websocket.headers.get("authorization", "")
+        if auth_hdr.startswith("Bearer "):
+            auth_token = auth_hdr[7:]
+
+    is_authenticated = False
+    if auth_token:
+        if hmac.compare_digest(auth_token, MEIKURAL_API_KEY) or verify_session_token(auth_token):
+            is_authenticated = True
+
+    if not is_authenticated:
+        logger.warning(
+            "WebSocket connection rejected: Missing or invalid authentication token.",
+            extra={"event_type": "unauthorized_websocket_attempt"},
+        )
+        await websocket.close(code=1008, reason="Unauthorized: Valid API key or session token required.")
+        return
+
     await websocket.accept()
     active_websockets.add(websocket)
     session_id = f"call_{uuid.uuid4().hex[:8]}"
@@ -1892,3 +2008,112 @@ async def websocket_audio_endpoint(websocket: WebSocket):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=False)
+
+
+@app.post("/telephony/twilio/voice")
+async def twilio_voice_webhook(request: Request):
+    """
+    Twilio Voice Webhook endpoint. Connects incoming carrier PSTN telephone calls
+    to Meikural's real-time biometrics stream via TwiML Media Streams.
+    """
+    host = request.headers.get("host") or "meikural-soc.onrender.com"
+    ws_protocol = "wss" if "https" in str(request.url) or "onrender.com" in host else "ws"
+    stream_token = generate_session_token(ttl_seconds=3600)
+    stream_url = f"{ws_protocol}://{host}/telephony/twilio/stream?token={stream_token}"
+
+    twiml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say voice="Polly.Aditi">Connecting to Meikural Voice Security Operations Center. Your call is protected by voice biometric sentinel.</Say>
+    <Connect>
+        <Stream url="{stream_url}" />
+    </Connect>
+</Response>"""
+    return Response(content=twiml_response, media_type="application/xml")
+
+
+@app.websocket("/telephony/twilio/stream")
+async def twilio_media_stream(websocket: WebSocket, token: Optional[str] = Query(None)):
+    """
+    Twilio Media Stream WebSocket handler for live telephone call interception.
+    Decodes incoming base64 mu-law 8kHz audio packets, evaluates voice spoof scores,
+    and terminates fraudulent calls directly through carrier signaling.
+    """
+    if not token or (not hmac.compare_digest(token, MEIKURAL_API_KEY) and not verify_session_token(token)):
+        await websocket.close(code=1008, reason="Unauthorized carrier media stream")
+        return
+
+    await websocket.accept()
+    session_id = f"pstn_{uuid.uuid4().hex[:8]}"
+    call_sid = None
+    stream_sid = None
+    audio_buffer = bytearray()
+    logger.info(f"Twilio Media Stream connected: session={session_id}")
+
+    try:
+        while True:
+            message_text = await websocket.receive_text()
+            data = json.loads(message_text)
+            event_type = data.get("event")
+
+            if event_type == "start":
+                call_sid = data.get("start", {}).get("callSid")
+                stream_sid = data.get("start", {}).get("streamSid")
+                custom_params = data.get("start", {}).get("customParameters", {})
+                caller_num = custom_params.get("From", "unknown_caller")
+                caller_hash = database.hash_caller_id(caller_num)
+                database.create_call(session_id=session_id, caller_id_hash=caller_hash)
+                logger.info(f"Twilio call started: sid={call_sid}, session={session_id}")
+
+            elif event_type == "media":
+                payload_b64 = data.get("media", {}).get("payload")
+                if payload_b64:
+                    raw_mulaw = base64.b64decode(payload_b64)
+                    audio_buffer.extend(raw_mulaw)
+
+                    # When we have accumulated 1.5 seconds of 8kHz audio (12,000 bytes):
+                    if len(audio_buffer) >= 12000:
+                        chunk_bytes = bytes(audio_buffer[:12000])
+                        audio_buffer = audio_buffer[12000:]
+
+                        # Decode G.711 mu-law 8kHz to linear PCM float32
+                        mulaw_int = np.frombuffer(chunk_bytes, dtype=np.int8)
+                        mu = 255.0
+                        q = mulaw_int.astype(np.float32)
+                        linear_8k = np.sign(q) * (1.0 / mu) * ((1.0 + mu) ** (np.abs(q) / 127.0) - 1.0)
+                        linear_16k = signal.resample(linear_8k, len(linear_8k) * 2).astype(np.float32)
+
+                        res = score_audio_chunk_detailed(linear_16k, sample_rate=16000, simulate_codec="g711_ulaw", session_id=session_id)
+                        score = res["passive_score"]
+
+                        database.record_event(
+                            session_id=session_id,
+                            score=score,
+                            smoothed_score=score,
+                            verdict=res["verdict"].upper(),
+                            timestamp=time.time(),
+                        )
+
+                        if score >= 0.65:
+                            logger.critical(
+                                f"CRITICAL VOICE CLONE INTERCEPTED ON CARRIER PSTN: session={session_id}, score={score}"
+                            )
+                            dispatch_step_up_alerts(session_id=session_id, risk_score=score)
+                            sip_signaler.trigger_sip_action(
+                                session_id=session_id,
+                                verdict="STEP_UP_VERIFICATION",
+                                call_id=call_sid,
+                                risk_score=score,
+                                dispatch_socket=True,
+                            )
+                            await websocket.close(code=1000, reason="Voice clone detected. Call terminated.")
+                            break
+
+            elif event_type == "stop":
+                logger.info(f"Twilio call ended: sid={call_sid}")
+                database.finalize_call(session_id=session_id, final_risk_score=0.1, final_verdict="COMPLETED")
+                break
+
+    except WebSocketDisconnect:
+        logger.info(f"Twilio Media Stream disconnected: session={session_id}")
+    except Exception as e:
+        logger.error(f"Error in Twilio Media Stream handler: {e}")

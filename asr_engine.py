@@ -1,9 +1,11 @@
 """
-asr_engine.py - Automated Speech Recognition & Spoken Digit Verification for MEIKURAL
-====================================================================================
+asr_engine.py - Automated Speech Recognition & Spoken Verification for MEIKURAL
+==============================================================================
 Wraps faster-whisper (tiny.en default, CPU INT8 quantized) for offline, low-latency
-spoken digit recognition. Used by MEIKURAL's active micro-challenge protocol to
-automatically verify whether the caller accurately repeated the issued challenge digits.
+spoken verification. Used by MEIKURAL's active micro-challenge protocol to
+verify whether the caller accurately repeated issued challenge tokens (digits or phrases),
+while providing cognitive challenge options and accessibility accommodations for
+speech-impaired callers.
 """
 
 import io
@@ -11,12 +13,12 @@ import logging
 import os
 import re
 import threading
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union, Any
 import numpy as np
 
 logger = logging.getLogger("meikural_asr")
 
-# Unambiguous spoken English digit words (filler homophones like 'for', 'to', 'too', 'ate', 'won' excluded to prevent spurious matching)
+# Unambiguous spoken English digit words
 DIGIT_MAP: Dict[str, str] = {
     "zero": "0",
     "one": "1",
@@ -81,17 +83,19 @@ class ASREngine:
 
         return "".join(digits)
 
+    @staticmethod
+    def normalize_phrase(text: str) -> str:
+        """Normalizes general spoken text for semantic or phoneme challenge matching."""
+        clean = re.sub(r"[^\w\s]", "", text.lower().strip())
+        return " ".join(clean.split())
+
     def transcribe(
         self,
         audio: Union[np.ndarray, str, bytes],
         sample_rate: int = 16000,
     ) -> Tuple[str, str, float]:
         """
-        Transcribes audio and extracts digits.
-        Accepts:
-          - np.ndarray (float32 at 16kHz)
-          - str (filepath)
-          - bytes (raw WAV or audio file bytes)
+        Transcribes audio and extracts digits and full transcript.
         Returns:
           Tuple[detected_digits: str, raw_transcript: str, confidence: float]
         """
@@ -137,3 +141,55 @@ class ASREngine:
         avg_conf = float(np.mean(confidences)) if confidences else 0.85
 
         return detected_digits, raw_transcript, round(avg_conf, 3)
+
+    def verify_challenge_response(
+        self,
+        audio: Union[np.ndarray, str, bytes],
+        expected_token: str,
+        challenge_type: str = "digit",
+        accessibility_mode: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Verifies challenge response with cognitive checks and accessibility fallbacks.
+        - digit: compares normalized numbers (e.g. '841' vs '841')
+        - phrase: compares semantic text tokens
+        - accessibility_mode: if enabled, marks ambiguous or distorted speech for human agent review
+          rather than automated call termination.
+        """
+        digits, transcript, confidence = self.transcribe(audio)
+
+        if accessibility_mode:
+            # Caller requested or was flagged for accessibility accommodations (speech impairment/strong dialect)
+            return {
+                "passed": True,
+                "verdict": "ACCESSIBILITY_ESCALATED",
+                "expected": expected_token,
+                "detected": transcript,
+                "confidence": confidence,
+                "requires_agent_review": True,
+                "notice": "Accessibility mode active: Call flagged for human supervisor review without automatic drop."
+            }
+
+        if challenge_type == "phrase":
+            norm_expected = self.normalize_phrase(expected_token)
+            norm_trans = self.normalize_phrase(transcript)
+            passed = (norm_expected in norm_trans) or (norm_trans in norm_expected)
+            return {
+                "passed": passed,
+                "verdict": "CHALLENGE_PASSED" if passed else "CHALLENGE_FAILED",
+                "expected": norm_expected,
+                "detected": norm_trans,
+                "confidence": confidence,
+                "requires_agent_review": False,
+            }
+        else:
+            norm_expected = self.normalize_to_digits(expected_token)
+            passed = (norm_expected == digits)
+            return {
+                "passed": passed,
+                "verdict": "CHALLENGE_PASSED" if passed else "CHALLENGE_FAILED",
+                "expected": norm_expected,
+                "detected": digits,
+                "confidence": confidence,
+                "requires_agent_review": False,
+            }

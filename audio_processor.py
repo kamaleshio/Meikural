@@ -215,6 +215,68 @@ def load_audio_any_format(audio_source: Union[str, bytes, os.PathLike, io.BytesI
     raise ValueError("Unable to decode audio data with soundfile or PyAV")
 
 
+class AcousticReplayDetector:
+    """
+    Detects replay attacks and duplicate audio injection across call sessions.
+    Maintains a rolling window of acoustic perceptual fingerprints (normalized energy
+    band histograms + spectral centroid trajectory) to identify replayed recordings.
+    """
+    _instance: Optional["AcousticReplayDetector"] = None
+
+    def __init__(self, history_size: int = 300, similarity_threshold: float = 0.985):
+        self.history_size = history_size
+        self.similarity_threshold = similarity_threshold
+        # List of (session_id, fingerprint_vector, timestamp)
+        self.recent_fingerprints: list = []
+
+    @classmethod
+    def get_instance(cls) -> "AcousticReplayDetector":
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def compute_fingerprint(self, waveform: np.ndarray) -> np.ndarray:
+        if len(waveform) < 160:
+            return np.zeros(16, dtype=np.float32)
+        window = waveform[: min(len(waveform), 16000)]
+        fft = np.abs(np.fft.rfft(window))
+        if len(fft) < 16:
+            return np.zeros(16, dtype=np.float32)
+        bands = np.array_split(fft, 16)
+        fp = np.array([float(np.sum(b**2)) for b in bands], dtype=np.float32)
+        norm = float(np.linalg.norm(fp))
+        return fp / (norm + 1e-8)
+
+    def check_replay(
+        self, waveform: np.ndarray, session_id: str = "default", current_time: Optional[float] = None
+    ) -> Tuple[bool, float]:
+        now = current_time or time.time()
+        fp = self.compute_fingerprint(waveform)
+        # Prune fingerprints older than 300 seconds
+        self.recent_fingerprints = [
+            (s, f, t) for s, f, t in self.recent_fingerprints if (now - t) < 300.0
+        ]
+
+        max_sim = 0.0
+        is_replay = False
+        for prev_session, prev_fp, prev_time in self.recent_fingerprints:
+            sim = float(np.dot(fp, prev_fp))
+            if sim > max_sim:
+                max_sim = sim
+            if sim >= self.similarity_threshold and (now - prev_time) > 2.5:
+                is_replay = True
+                break
+
+        self.recent_fingerprints.append((session_id, fp, now))
+        if len(self.recent_fingerprints) > self.history_size:
+            self.recent_fingerprints.pop(0)
+
+        return is_replay, round(max_sim, 4)
+
+
+replay_detector = AcousticReplayDetector.get_instance()
+
+
 class AASISTWrapper:
     """
     Singleton wrapper for the AASIST Anti-Spoofing PyTorch model.
@@ -334,9 +396,11 @@ class AASISTWrapper:
         sample_rate: int = TARGET_SAMPLE_RATE,
         threshold: float = 0.50,
         simulate_codec: Optional[str] = None,
+        session_id: str = "default",
     ) -> Dict:
         """
         Full detailed inference pass returning scores, audio health, verdict, confidence, and latency.
+        Includes acoustic replay attack detection.
         """
         start_time = time.perf_counter()
         tensor_x, raw_mono, duration_ms = self.preprocess_waveform(waveform, sample_rate, simulate_codec=simulate_codec)
@@ -364,12 +428,20 @@ class AASISTWrapper:
             calibrated_spoof_prob = 0.0 if centered_llr > 0 else 1.0
         spoof_prob = float(np.clip(calibrated_spoof_prob, 0.0001, 0.9999))
 
+        # Check for replay attack / repeated soundboard injection
+        is_replay, replay_sim = replay_detector.check_replay(raw_mono, session_id=session_id)
+        if is_replay and health["is_speech"]:
+            spoof_prob = max(spoof_prob, 0.94)
+
         # Determine verdict and confidence
         if not health["is_speech"]:
             spoof_prob = 0.0
             verdict = "silence"
             confidence = "high"
             raw_logits = [-5.0, 5.0]
+        elif is_replay:
+            verdict = "spoof"
+            confidence = "high"
         elif spoof_prob >= 0.65:
             verdict = "spoof"
             confidence = "high" if spoof_prob >= 0.85 else "medium"
@@ -390,6 +462,8 @@ class AASISTWrapper:
             "audio_health": health,
             "inference_latency_ms": round(latency_ms, 2),
             "codec_profile": simulate_codec or "uncompressed_pcm_16k",
+            "is_replay": is_replay,
+            "replay_similarity": replay_sim,
         }
 
     def score(
@@ -397,9 +471,10 @@ class AASISTWrapper:
         waveform: Union[np.ndarray, torch.Tensor, bytes, str, os.PathLike],
         sample_rate: int = TARGET_SAMPLE_RATE,
         simulate_codec: Optional[str] = None,
+        session_id: str = "default",
     ) -> float:
         """Simple scalar score wrapper."""
-        result = self.score_detailed(waveform, sample_rate, simulate_codec=simulate_codec)
+        result = self.score_detailed(waveform, sample_rate, simulate_codec=simulate_codec, session_id=session_id)
         return result["passive_score"]
 
 
@@ -407,12 +482,13 @@ def score_audio_chunk(
     waveform: Union[np.ndarray, torch.Tensor, bytes, str, os.PathLike],
     sample_rate: int = TARGET_SAMPLE_RATE,
     simulate_codec: Optional[str] = None,
+    session_id: str = "default",
 ) -> float:
     """
     Public 1-line wrapper returning passive spoof score [0.0 - 1.0].
     """
     wrapper = AASISTWrapper.get_instance()
-    return wrapper.score(waveform, sample_rate, simulate_codec=simulate_codec)
+    return wrapper.score(waveform, sample_rate, simulate_codec=simulate_codec, session_id=session_id)
 
 
 def score_audio_chunk_detailed(
@@ -420,9 +496,10 @@ def score_audio_chunk_detailed(
     sample_rate: int = TARGET_SAMPLE_RATE,
     threshold: float = 0.50,
     simulate_codec: Optional[str] = None,
+    session_id: str = "default",
 ) -> Dict:
     """
     Public detailed wrapper returning full telemetry & classification dict.
     """
     wrapper = AASISTWrapper.get_instance()
-    return wrapper.score_detailed(waveform, sample_rate, threshold, simulate_codec=simulate_codec)
+    return wrapper.score_detailed(waveform, sample_rate, threshold, simulate_codec=simulate_codec, session_id=session_id)

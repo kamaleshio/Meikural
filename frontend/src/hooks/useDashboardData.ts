@@ -127,7 +127,10 @@ export function useDashboardData() {
     setWsState('reconnecting');
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.host || '127.0.0.1:8000';
-    const wsUrl = `${protocol}//${host}/ws/audio`;
+    const token = getClientApiKey();
+    const wsUrl = token
+      ? `${protocol}//${host}/ws/audio?token=${encodeURIComponent(token)}`
+      : `${protocol}//${host}/ws/audio`;
 
     try {
       const ws = new WebSocket(wsUrl);

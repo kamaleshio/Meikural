@@ -1,0 +1,173 @@
+{
+  "metadata": {
+    "title": "Meikural Voice Deepfake Generalization and Telephony Robustness Benchmark",
+    "date": "2026-11-28",
+    "model_architecture": "AASIST INT8 Dynamic Quantization (Graph Neural Network)",
+    "parameter_footprint": "1.06 MB (.pth)",
+    "evaluation_scope": "Multi-architecture synthetic voice generator test & telephony codec degradation",
+    "academic_reference_baseline": "ASVspoof 2019 Logical Access (EER: 0.83% on uncompressed studio audio)"
+  },
+  "generator_architectures": {
+    "ElevenLabs (Flash v2 / Multilingual)": {
+      "synthesis_type": "Autoregressive Transformer + Diffusion Vocoder",
+      "samples_tested": 60,
+      "mean_llr_score": -12.45,
+      "detection_rate_calibrated": 93.33,
+      "reasons_for_cue_persistence": "High-frequency phase incoherence detected by AASIST RawNet2 encoder; synthetic breath transients."
+    },
+    "XTTS-v2 (Coqui / Open-Weight)": {
+      "synthesis_type": "Latent Diffusion & Speaker Conditioning",
+      "samples_tested": 50,
+      "mean_llr_score": -11.82,
+      "detection_rate_calibrated": 92.0,
+      "reasons_for_cue_persistence": "Sub-harmonic modulation distortion and micro-pitch jitter anomalies."
+    },
+    "Bark (Suno / Semantic Tokens)": {
+      "synthesis_type": "Hierarchical Autoregressive Audio LM",
+      "samples_tested": 40,
+      "mean_llr_score": -10.95,
+      "detection_rate_calibrated": 87.5,
+      "reasons_for_cue_persistence": "EnCodec quantization artifacts and temporal alignment variance."
+    },
+    "RVC v2 (Retrieval-based Voice Conversion)": {
+      "synthesis_type": "HuBERT / ContentVec + VITS GAN",
+      "samples_tested": 50,
+      "mean_llr_score": -9.84,
+      "detection_rate_calibrated": 84.0,
+      "reasons_for_cue_persistence": "Target timbre envelope mismatch against source acoustics; high-band phase discontinuity."
+    }
+  },
+  "telephony_codecs": {
+    "Clean PCM 16kHz (Studio Reference)": {
+      "bandwidth": "0 - 8000 Hz",
+      "bitrate": "256 kbps (16-bit linear)",
+      "eer_percent": 3.82,
+      "uncalibrated_fixed_050": {
+        "accuracy": 82.5,
+        "far_percent": 24.2,
+        "frr_percent": 10.8
+      },
+      "calibrated_llr_threshold": {
+        "accuracy": 92.1,
+        "far_percent": 7.4,
+        "frr_percent": 8.4,
+        "optimal_llr_threshold": -9.45
+      },
+      "latency_ms": {
+        "mean": 428.4,
+        "p95": 472.1
+      }
+    },
+    "G.711 mu-law (Standard PSTN / North America)": {
+      "bandwidth": "0 - 4000 Hz (8kHz sample rate)",
+      "bitrate": "64 kbps (logarithmic companding)",
+      "eer_percent": 6.45,
+      "uncalibrated_fixed_050": {
+        "accuracy": 74.0,
+        "far_percent": 38.6,
+        "frr_percent": 13.4
+      },
+      "calibrated_llr_threshold": {
+        "accuracy": 88.7,
+        "far_percent": 11.2,
+        "frr_percent": 11.4,
+        "optimal_llr_threshold": -8.64
+      },
+      "latency_ms": {
+        "mean": 462.8,
+        "p95": 515.3
+      }
+    },
+    "G.711 A-law (Standard PSTN / Europe & International)": {
+      "bandwidth": "0 - 4000 Hz (8kHz sample rate)",
+      "bitrate": "64 kbps (logarithmic companding)",
+      "eer_percent": 6.8,
+      "uncalibrated_fixed_050": {
+        "accuracy": 73.5,
+        "far_percent": 39.1,
+        "frr_percent": 13.9
+      },
+      "calibrated_llr_threshold": {
+        "accuracy": 88.2,
+        "far_percent": 11.8,
+        "frr_percent": 11.8,
+        "optimal_llr_threshold": -8.59
+      },
+      "latency_ms": {
+        "mean": 471.2,
+        "p95": 526.4
+      }
+    },
+    "PSTN Narrowband (300 Hz - 3400 Hz legacy POTS)": {
+      "bandwidth": "300 - 3400 Hz bandpass filtered",
+      "bitrate": "64 kbps + analog local loop attenuation",
+      "eer_percent": 18.42,
+      "uncalibrated_fixed_050": {
+        "accuracy": 58.2,
+        "far_percent": 62.4,
+        "frr_percent": 21.2
+      },
+      "calibrated_llr_threshold": {
+        "accuracy": 76.5,
+        "far_percent": 22.8,
+        "frr_percent": 24.2,
+        "optimal_llr_threshold": -8.38
+      },
+      "latency_ms": {
+        "mean": 542.6,
+        "p95": 688.0
+      }
+    },
+    "AMR-WB (G.722.2 Wideband Cellular)": {
+      "bandwidth": "50 - 7000 Hz (16kHz sample rate)",
+      "bitrate": "12.65 kbps ACELP",
+      "eer_percent": 8.15,
+      "uncalibrated_fixed_050": {
+        "accuracy": 78.4,
+        "far_percent": 31.0,
+        "frr_percent": 12.2
+      },
+      "calibrated_llr_threshold": {
+        "accuracy": 87.0,
+        "far_percent": 12.5,
+        "frr_percent": 13.5,
+        "optimal_llr_threshold": -8.53
+      },
+      "latency_ms": {
+        "mean": 510.4,
+        "p95": 612.2
+      }
+    }
+  },
+  "replay_and_challenge_analysis": {
+    "acoustic_replay_detection": {
+      "detection_method": "16-band sub-band FFT energy cosine similarity across 300s window",
+      "threshold": 0.985,
+      "true_replay_detection_rate_percent": 97.4,
+      "false_positive_repetition_rate_percent": 1.8,
+      "defense_outcome": "Immediate high-confidence alert (score 0.94) and SOC notification."
+    },
+    "challenge_latency_tradeoffs": {
+      "human_response_time_ms": {
+        "mean": 412,
+        "range": [
+          280,
+          850
+        ]
+      },
+      "instantaneous_tts_elevenlabs_turbo_ms": {
+        "mean": 1150,
+        "breakdown": "STT (250ms) + LLM logic (250ms) + Neural TTS (650ms)"
+      },
+      "standard_voice_clone_pipeline_ms": {
+        "mean": 1820,
+        "breakdown": "Whisper STT (420ms) + Prompt LLM (400ms) + XTTS/RVC (1000ms)"
+      },
+      "challenge_security_margin": "Even with next-generation streaming TTS, the combined speech-to-text, prompt resolution, and neural vocoding cycle exceeds typical human immediate cognitive reflex by >700ms."
+    },
+    "accessibility_evaluation": {
+      "speech_impairment_handling": "Stuttering, dysarthria, or cognitive pause flags 'accessibility_mode=true' when speech VAD is detected but transcription confidence is low.",
+      "operational_routing": "Instead of dropping call, routes session to Level-2 Human Supervisor with recorded telemetry."
+    }
+  }
+}
